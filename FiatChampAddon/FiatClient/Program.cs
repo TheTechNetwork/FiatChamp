@@ -1,16 +1,17 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Globalization;
-using Cocona;
-using CoordinateSharp;
 using FiatChamp;
 using FiatChamp.HA;
-using Flurl.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Serilog;
 using Serilog.Events;
 
-var builder = CoconaApp.CreateBuilder();
+var builder = Host.CreateApplicationBuilder(args);
+
+builder.Logging.ClearProviders(); // Serilog does the logging
 
 builder.Configuration.AddEnvironmentVariables("FiatChamp_");
 
@@ -23,7 +24,7 @@ builder.Services.AddOptions<AppConfig>()
   .ValidateDataAnnotations()
   .ValidateOnStart();
 
-var app = builder.Build();
+using var app = builder.Build();
 
 var persistentHaEntities = new ConcurrentDictionary<string, IEnumerable<HaEntity>>();
 var appConfig = builder.Configuration.Get<AppConfig>();
@@ -43,7 +44,11 @@ if (appConfig.Brand is FcaBrand.Ram or FcaBrand.Dodge or FcaBrand.AlfaRomeo)
   Log.Warning("{0} support is experimental.", appConfig.Brand);
 }
 
-await app.RunAsync(async (CoconaAppContext ctx) =>
+await app.StartAsync();
+await Run(app.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping);
+await app.StopAsync();
+
+async Task Run(CancellationToken cancellationToken)
 {
   Log.Information("{0}", appConfig.ToStringWithoutSecrets());
   Log.Debug("{0}", appConfig.Dump());
@@ -61,7 +66,7 @@ await app.RunAsync(async (CoconaAppContext ctx) =>
 
   await mqttClient.Connect();
 
-  while (!ctx.CancellationToken.IsCancellationRequested)
+  while (!cancellationToken.IsCancellationRequested)
   {
     Log.Information("Now fetching new data...");
 
@@ -85,7 +90,7 @@ await app.RunAsync(async (CoconaAppContext ctx) =>
           await TrySendCommand(fiatClient, FiatCommand.VF, vehicle.Vin);
         }
 
-        await Task.Delay(TimeSpan.FromSeconds(10), ctx.CancellationToken);
+        await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
 
         var vehicleName = string.IsNullOrEmpty(vehicle.Nickname) ? "Car" : vehicle.Nickname;
         var suffix = appConfig.DevMode ? "DEV" : "";
@@ -99,16 +104,14 @@ await app.RunAsync(async (CoconaAppContext ctx) =>
           Version = "1.0"
         };
 
-        var currentCarLocation = new Coordinate(vehicle.Location.Latitude, vehicle.Location.Longitude);
-
-        var zones = await haClient.GetZonesAscending(currentCarLocation);
+        var zones = await haClient.GetZonesAscending(vehicle.Location.Latitude, vehicle.Location.Longitude);
 
         Log.Debug("Zones: {0}", zones.Dump());
 
         var tracker = new HaDeviceTracker(mqttClient, "CAR_LOCATION", haDevice)
         {
-          Lat = currentCarLocation.Latitude.ToDouble(),
-          Lon = currentCarLocation.Longitude.ToDouble(),
+          Lat = vehicle.Location.Latitude,
+          Lon = vehicle.Location.Longitude,
           StateValue = zones.FirstOrDefault()?.FriendlyName ?? appConfig.CarUnknownLocation
         };
 
@@ -188,7 +191,7 @@ await app.RunAsync(async (CoconaAppContext ctx) =>
         await Parallel.ForEachAsync(sensors.Values, async (sensor, token) => { await sensor.Announce(); });
 
         Log.Debug("Waiting for home assistant to process all sensors");
-        await Task.Delay(TimeSpan.FromSeconds(5), ctx.CancellationToken);
+        await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
 
         await Parallel.ForEachAsync(sensors.Values, async (sensor, token) => { await sensor.PublishState(); });
 
@@ -211,20 +214,14 @@ await app.RunAsync(async (CoconaAppContext ctx) =>
         }
       }
     }
-    catch (FlurlHttpException httpException)
+    catch (ApiException apiException)
     {
       Log.Warning($"Error connecting to the FIAT API. \n" +
                   $"This can happen from time to time. Retrying in {appConfig.RefreshInterval} minutes.");
 
-      Log.Debug("ERROR: {0}", httpException.Message);
-      Log.Debug("STATUS: {0}", httpException.StatusCode);
-
-      var task = httpException.Call?.Response?.GetStringAsync();
-
-      if (task != null)
-      {
-        Log.Debug("RESPONSE: {0}", await task);
-      }
+      Log.Debug("ERROR: {0}", apiException.Message);
+      Log.Debug("STATUS: {0}", apiException.StatusCode);
+      Log.Debug("RESPONSE: {0}", apiException.ResponseBody);
     }
     catch (Exception e)
     {
@@ -235,11 +232,11 @@ await app.RunAsync(async (CoconaAppContext ctx) =>
 
     WaitHandle.WaitAny(new[]
     {
-      ctx.CancellationToken.WaitHandle,
+      cancellationToken.WaitHandle,
       forceLoopResetEvent
     }, TimeSpan.FromMinutes(appConfig.RefreshInterval));
   }
-});
+}
 
 async Task<bool> TrySendCommand(IFiatClient fiatClient, FiatCommand command, string vin)
 {

@@ -3,7 +3,7 @@ url: "https://github.com/thetechnetwork/FiatChamp"
 description: "Connect your FIAT (uconnect) car to Home Assistant. 🚗"
 services:
     - "mqtt:want"
-version: "3.0.9"
+version: "3.1.0"
 homeassistant_api: true
 image: "ghcr.io/thetechnetwork/image-{arch}-fiat-champ"
 slug: "fiat_champ"
@@ -43,4 +43,3 @@ schema:
   StartDelaySeconds: int?
 arch:
   - amd64
-  - armv7

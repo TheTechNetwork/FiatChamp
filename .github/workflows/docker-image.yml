@@ -1,10 +1,11 @@
 name: Docker Image CI
 
 on:
-  push:
-    branches: [ "dev" ]
   pull_request:
     branches: [ "dev" ]
+
+permissions:
+  contents: read
 
 jobs:
 
@@ -13,6 +14,16 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
     - name: Build the Docker image
-      run: docker build . --file Dockerfile --tag ebFiatChamp:$(date +%s)
+      run: docker build FiatChampAddon --tag fiatchamp
+    - name: Start the app on fake data
+      run: |
+        docker run --name fiatchamp --detach --entrypoint /build/FiatChamp \
+          -e FiatChamp_UseFakeApi=true -e FiatChamp_FiatUser=test -e FiatChamp_FiatPw=test \
+          -e FiatChamp_MqttServer=127.0.0.1 -e FiatChamp_SupervisorToken=test fiatchamp
+        sleep 10
+        docker logs fiatchamp 2>&1 | tee log.txt
+        grep "FOUND CAR" log.txt
