@@ -2,8 +2,6 @@ using System.Text;
 using Amazon;
 using Amazon.CognitoIdentity;
 using Amazon.Runtime;
-using Flurl;
-using Flurl.Http;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Serilog;
@@ -312,9 +310,10 @@ public class FiatClient : IFiatClient
   private readonly string _password;
   private readonly FcaBrand _brand;
   private readonly FcaRegion _region;
-  private readonly CookieJar _cookieJar = new();
 
-  private readonly IFlurlClient _defaultHttpClient;
+  private readonly ApiClient _loginClient = new(retry: true, keepCookies: true);
+  private readonly ApiClient _apiClient = new(retry: true);
+  private readonly ApiClient _commandClient = new(); // a command must not be sent twice
 
   private (string userUid, ImmutableCredentials awsCredentials)? _loginInfo = null;
 
@@ -381,11 +380,6 @@ public class FiatClient : IFiatClient
         _locale = "en_us";
       }
     }
-
-    _defaultHttpClient = new FlurlClient().Configure(settings =>
-    {
-      settings.HttpClientFactory = new PollyHttpClientFactory();
-    });
   }
 
   public async Task LoginAndKeepSessionAlive()
@@ -418,60 +412,49 @@ public class FiatClient : IFiatClient
 
   private async Task Login()
   {
-    var loginResponse = await _loginUrl
-      .WithClient(_defaultHttpClient)
-      .AppendPathSegment("accounts.webSdkBootstrap")
-      .SetQueryParam("apiKey", _loginApiKey)
-      .WithCookies(_cookieJar)
-      .GetJsonAsync<FiatLoginResponse>();
+    var loginResponse = await _loginClient.Get<FiatLoginResponse>(
+      ApiClient.BuildUri(_loginUrl, ["accounts.webSdkBootstrap"], new Dictionary<string, object>
+      {
+        { "apiKey", _loginApiKey }
+      }));
 
     Log.Debug("{0}", loginResponse.Dump());
 
     loginResponse.ThrowOnError("Login failed.");
 
-    var authResponse = await _loginUrl
-      .WithClient(_defaultHttpClient)
-      .AppendPathSegment("accounts.login")
-      .WithCookies(_cookieJar)
-      .PostUrlEncodedAsync(
+    var authResponse = await _loginClient.PostForm<FiatAuthResponse>(
+      ApiClient.BuildUri(_loginUrl, ["accounts.login"]),
         WithFiatDefaultParameter(new()
         {
           { "loginID", _user },
           { "password", _password },
           { "sessionExpiration", TimeSpan.FromMinutes(5).TotalSeconds },
           { "include", "profile,data,emails,subscriptions,preferences" },
-        }))
-      .ReceiveJson<FiatAuthResponse>();
+        }));
 
     Log.Debug("{0}", authResponse.Dump());
 
     authResponse.ThrowOnError("Authentication failed.");
 
-    var jwtResponse = await _loginUrl
-      .WithClient(_defaultHttpClient)
-      .AppendPathSegment("accounts.getJWT")
-      .SetQueryParams(
+    var jwtResponse = await _loginClient.Get<FiatJwtResponse>(
+      ApiClient.BuildUri(_loginUrl, ["accounts.getJWT"],
         WithFiatDefaultParameter(new()
         {
           { "fields", "profile.firstName,profile.lastName,profile.email,country,locale,data.disclaimerCodeGSDP" },
           { "login_token", authResponse.SessionInfo.LoginToken }
-        }))
-      .WithCookies(_cookieJar)
-      .GetJsonAsync<FiatJwtResponse>();
+        })));
 
     Log.Debug("{0}", jwtResponse.Dump());
 
     jwtResponse.ThrowOnError("Authentication failed.");
 
-    var identityResponse = await _tokenUrl
-      .WithClient(_defaultHttpClient)
-      .WithHeader("content-type", "application/json")
-      .WithHeaders(WithAwsDefaultParameter(_apiKey))
-      .PostJsonAsync(new
+    var identityResponse = await _apiClient.PostJson<FcaIdentityResponse>(
+      ApiClient.BuildUri(_tokenUrl),
+      new
       {
         gigya_token = jwtResponse.IdToken,
-      })
-      .ReceiveJson<FcaIdentityResponse>();
+      },
+      WithAwsDefaultParameter(_apiKey));
 
     Log.Debug("{0}", identityResponse.Dump());
     
@@ -532,18 +515,18 @@ public class FiatClient : IFiatClient
     ArgumentNullException.ThrowIfNull(_loginInfo);
     
     var (userUid, awsCredentials) = _loginInfo.Value;
+    var signer = new AwsSigner(awsCredentials, _awsEndpoint);
 
     var data = new
     {
       pin = Convert.ToBase64String(Encoding.UTF8.GetBytes(pin))
     };
 
-    var pinAuthResponse = await _authUrl
-      .AppendPathSegments("v1", "accounts", userUid, "ignite", "pin", "authenticate")
-      .WithHeaders(WithAwsDefaultParameter(_authApiKey))
-      .AwsSign(awsCredentials, _awsEndpoint, data)
-      .PostJsonAsync(data)
-      .ReceiveJson<FcaPinAuthResponse>();
+    var pinAuthResponse = await _commandClient.PostJson<FcaPinAuthResponse>(
+      ApiClient.BuildUri(_authUrl, ["v1", "accounts", userUid, "ignite", "pin", "authenticate"]),
+      data,
+      WithAwsDefaultParameter(_authApiKey),
+      signer);
 
     Log.Debug("{0}", pinAuthResponse.Dump());
 
@@ -553,12 +536,11 @@ public class FiatClient : IFiatClient
       pinAuth = pinAuthResponse.Token
     };
 
-    var commandResponse = await _apiUrl
-      .AppendPathSegments("v1", "accounts", userUid, "vehicles", vin, action)
-      .WithHeaders(WithAwsDefaultParameter(_apiKey))
-      .AwsSign(awsCredentials, _awsEndpoint, json)
-      .PostJsonAsync(json)
-      .ReceiveJson<FcaCommandResponse>();
+    var commandResponse = await _commandClient.PostJson<FcaCommandResponse>(
+      ApiClient.BuildUri(_apiUrl, ["v1", "accounts", userUid, "vehicles", vin, action]),
+      json,
+      WithAwsDefaultParameter(_apiKey),
+      signer);
 
     Log.Debug("{0}", commandResponse.Dump());
   }
@@ -568,36 +550,33 @@ public class FiatClient : IFiatClient
     ArgumentNullException.ThrowIfNull(_loginInfo);
 
     var (userUid, awsCredentials) = _loginInfo.Value;
+    var signer = new AwsSigner(awsCredentials, _awsEndpoint);
 
-    var vehicleResponse = await _apiUrl
-      .WithClient(_defaultHttpClient)
-      .AppendPathSegments("v4", "accounts", userUid, "vehicles")
-      .SetQueryParam("stage", "ALL")
-      .WithHeaders(WithAwsDefaultParameter(_apiKey))
-      .AwsSign(awsCredentials, _awsEndpoint)
-      .GetJsonAsync<VehicleResponse>();
+    var vehicleResponse = await _apiClient.Get<VehicleResponse>(
+      ApiClient.BuildUri(_apiUrl, ["v4", "accounts", userUid, "vehicles"], new Dictionary<string, object>
+      {
+        { "stage", "ALL" }
+      }),
+      WithAwsDefaultParameter(_apiKey),
+      signer);
 
     Log.Debug("{0}", vehicleResponse.Dump());
 
     foreach (var vehicle in vehicleResponse.Vehicles)
     {
-      var vehicleDetails = await _apiUrl
-        .WithClient(_defaultHttpClient)
-        .AppendPathSegments("v2", "accounts", userUid, "vehicles", vehicle.Vin, "status")
-        .WithHeaders(WithAwsDefaultParameter(_apiKey))
-        .AwsSign(awsCredentials, _awsEndpoint)
-        .GetJsonAsync<JObject>();
+      var vehicleDetails = await _apiClient.Get<JObject>(
+        ApiClient.BuildUri(_apiUrl, ["v2", "accounts", userUid, "vehicles", vehicle.Vin, "status"]),
+        WithAwsDefaultParameter(_apiKey),
+        signer);
       
       Log.Debug("{0}", vehicleDetails.Dump());
 
       vehicle.Details = vehicleDetails;
 
-      var vehicleLocation = await _apiUrl
-        .WithClient(_defaultHttpClient)
-        .AppendPathSegments("v1", "accounts", userUid, "vehicles", vehicle.Vin, "location", "lastknown")
-        .WithHeaders(WithAwsDefaultParameter(_apiKey))
-        .AwsSign(awsCredentials, _awsEndpoint)
-        .GetJsonAsync<VehicleLocation>();
+      var vehicleLocation = await _apiClient.Get<VehicleLocation>(
+        ApiClient.BuildUri(_apiUrl, ["v1", "accounts", userUid, "vehicles", vehicle.Vin, "location", "lastknown"]),
+        WithAwsDefaultParameter(_apiKey),
+        signer);
 
       vehicle.Location = vehicleLocation;
 

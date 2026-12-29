@@ -1,9 +1,5 @@
-using CoordinateSharp;
-using Flurl;
-using Flurl.Http;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using Serilog;
 
 namespace FiatChamp.HA;
 
@@ -40,31 +36,37 @@ public class HaRestApiZone
   public bool Passive { get; set; }
   public string? Icon { get; set; }
   [JsonProperty("friendly_name")] public string FriendlyName { get; set; } = null!;
-  [JsonIgnore] public Coordinate Coordinate => new Coordinate(this.Latitude, this.Longitude);
+
+  /// <summary>The distance in meters to a position, on a sphere (haversine formula).</summary>
+  public double DistanceTo(double latitude, double longitude)
+  {
+    const double earthRadius = 6371000;
+
+    var halfLat = double.DegreesToRadians(latitude - this.Latitude) / 2;
+    var halfLon = double.DegreesToRadians(longitude - this.Longitude) / 2;
+    var a = Math.Pow(Math.Sin(halfLat), 2) +
+            Math.Cos(double.DegreesToRadians(this.Latitude)) * Math.Cos(double.DegreesToRadians(latitude)) *
+            Math.Pow(Math.Sin(halfLon), 2);
+
+    return 2 * earthRadius * Math.Asin(Math.Min(1, Math.Sqrt(a)));
+  }
 }
 
 public class HaRestApi
 {
+  private readonly ApiClient _client = new();
   private readonly string _url;
   private readonly string _token;
 
   public HaRestApi(string url, string token)
   {
-    _url = url.AppendPathSegment("api");
+    _url = url;
     _token = token;
   }
 
-  public HaRestApi(string token)
-  {
-    _token = token;
-  }
-  
   private async Task<JObject> GetConfig()
   {
-    return await _url
-      .WithOAuthBearerToken(_token)
-      .AppendPathSegment("config")
-      .GetJsonAsync<JObject>();
+    return await _client.GetWithToken<JObject>(ApiClient.BuildUri(_url, ["api", "config"]), _token);
   }
   
   public async Task<string> GetTimeZone()
@@ -92,23 +94,18 @@ public class HaRestApi
     return zones;
   }
   
-  public async Task<IReadOnlyList<HaRestApiZone>> GetZonesAscending(Coordinate inside)
+  public async Task<IReadOnlyList<HaRestApiZone>> GetZonesAscending(double latitude, double longitude)
   {
     var zones = await this.GetZones();
     return zones
-      .Where(zone => zone.Coordinate.Get_Distance_From_Coordinate(inside).Meters <= zone.Radius)
-      .OrderBy(zone => zone.Coordinate.Get_Distance_From_Coordinate(inside).Meters)
+      .Where(zone => zone.DistanceTo(latitude, longitude) <= zone.Radius)
+      .OrderBy(zone => zone.DistanceTo(latitude, longitude))
       .ToArray();
   }
 
   public async Task<IReadOnlyList<HaRestApiEntityState>> GetStates()
   {
-    var result = await _url
-      .WithOAuthBearerToken(_token)
-      .AppendPathSegment("states")
-      .GetJsonAsync<HaRestApiEntityState[]>();
-    
-    return result.ToArray();
+    return await _client.GetWithToken<HaRestApiEntityState[]>(ApiClient.BuildUri(_url, ["api", "states"]), _token);
   }
 }
 

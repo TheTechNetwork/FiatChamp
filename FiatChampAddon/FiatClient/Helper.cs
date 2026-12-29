@@ -1,9 +1,3 @@
-using System.Diagnostics;
-using System.Text;
-using Amazon;
-using Amazon.Runtime;
-using AwsSignatureVersion4.Private;
-using Flurl.Http;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -39,22 +33,6 @@ public static class Helper
     }
 
     return result;
-  }
-
-  public static IFlurlRequest AwsSign(this IFlurlRequest request, ImmutableCredentials credentials,
-    RegionEndpoint regionEndpoint, object? data = null)
-  {
-    request.BeforeCall(call =>
-    {
-      var json = data == null ? "" : JsonConvert.SerializeObject(data);
-      call.HttpRequestMessage.Content = new StringContent(json, Encoding.UTF8, "application/json");
-
-      Signer.Sign(call.HttpRequestMessage,
-        null, new List<KeyValuePair<string, IEnumerable<string>>>(),
-        DateTime.Now, regionEndpoint.SystemName, "execute-api", credentials);
-    });
-
-    return request;
   }
 
   public static string Dump(this object? o)
